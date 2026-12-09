@@ -6,69 +6,102 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import coil.load
+import coil.size.Precision
 import com.github.chrisbanes.photoview.PhotoView
+import java.util.concurrent.atomic.AtomicBoolean
 
-// 查看单张图片的 Activity，支持共享元素过渡和高分辨率图片加载
 class PhotoViewActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_photo_view)
 
-        // 延迟共享元素过渡，等图片加载完成再动画
         postponeEnterTransition()
 
         val photoView = findViewById<PhotoView>(R.id.photo_view)
-        val fileUrl = intent.getStringExtra("file_url")       // 高分辨率图片 URL
-        val previewUrl = intent.getStringExtra("preview_url") // 低分辨率预览 URL
-        val transitionName = intent.getStringExtra("transition_name") // 共享元素名称
+        val fileUrl = intent.getStringExtra("file_url")
+        val sampleUrl = intent.getStringExtra("sample_url")
+        val previewUrl = intent.getStringExtra("preview_url")
+        val transitionName = intent.getStringExtra("transition_name")
 
-        // URL 检查
         if (fileUrl.isNullOrEmpty()) {
+            startPostponedEnterTransition()
             Toast.makeText(this, R.string.image_url_not_found, Toast.LENGTH_SHORT).show()
             finish()
             return
         }
 
-        // 设置共享元素名称
         ViewCompat.setTransitionName(photoView, transitionName)
 
-        // ===== Step 1: 先加载预览图 =====
-        photoView.load(previewUrl) {
-            error(android.R.drawable.ic_menu_close_clear_cancel) // 加载失败显示默认图
-            listener(onSuccess = { _, _ ->
-                // 预览图加载成功后开始过渡动画
+        val transitionResumed = AtomicBoolean(false)
+        val highResStarted = AtomicBoolean(false)
+
+        fun resumeEnterTransitionOnce() {
+            if (transitionResumed.compareAndSet(false, true) && !isFinishing && !isDestroyed) {
                 startPostponedEnterTransition()
-            })
+            }
         }
 
-        // ===== Step 2: 监听共享元素过渡结束事件，加载高分辨率图片 =====
-        window.sharedElementEnterTransition.addListener(object : Transition.TransitionListener {
-
-            override fun onTransitionEnd(transition: Transition) {
-                // 动画结束后加载高清图
-                photoView.load(fileUrl) {
-                    placeholderMemoryCacheKey(previewUrl) // 保持显示预览图直到高清图加载完成
-                    error(android.R.drawable.ic_menu_close_clear_cancel)
-                    crossfade(true) // 淡入效果
+        fun loadHighResOnce(placeholderKey: String?) {
+            if (!highResStarted.compareAndSet(false, true) || isFinishing || isDestroyed) return
+            photoView.load(fileUrl) {
+                allowHardware(false)
+                size(4096, 4096)
+                precision(Precision.INEXACT)
+                if (!placeholderKey.isNullOrBlank()) {
+                    placeholderMemoryCacheKey(placeholderKey)
                 }
-                // 移除监听器，避免重复触发
+                error(android.R.drawable.ic_menu_close_clear_cancel)
+                crossfade(true)
+            }
+        }
+
+        val initialPreview = sampleUrl?.takeIf { it.isNotBlank() }
+            ?: previewUrl?.takeIf { it.isNotBlank() }
+
+        // Guard against missing/failed preview deadlocking postponed enter transition
+        photoView.postDelayed({
+            resumeEnterTransitionOnce()
+            loadHighResOnce(initialPreview)
+        }, 650L)
+
+        if (initialPreview != null && initialPreview != fileUrl) {
+            photoView.load(initialPreview) {
+                allowHardware(false)
+                size(2048, 2048)
+                precision(Precision.INEXACT)
+                error(android.R.drawable.ic_menu_close_clear_cancel)
+                listener(
+                    onSuccess = { _, _ -> resumeEnterTransitionOnce() },
+                    onError = { _, _ ->
+                        resumeEnterTransitionOnce()
+                        loadHighResOnce(null)
+                    }
+                )
+            }
+        } else {
+            resumeEnterTransitionOnce()
+            loadHighResOnce(initialPreview)
+        }
+
+        window.sharedElementEnterTransition?.addListener(object : Transition.TransitionListener {
+            override fun onTransitionEnd(transition: Transition) {
                 transition.removeListener(this)
+                loadHighResOnce(initialPreview)
+            }
+
+            override fun onTransitionCancel(transition: Transition) {
+                transition.removeListener(this)
+                loadHighResOnce(initialPreview)
             }
 
             override fun onTransitionStart(transition: Transition) {}
-            override fun onTransitionCancel(transition: Transition) {
-                transition.removeListener(this)
-            }
             override fun onTransitionPause(transition: Transition) {}
             override fun onTransitionResume(transition: Transition) {}
         })
 
-        // ===== Step 3: 点击图片退出页面 =====
         photoView.setOnPhotoTapListener { _, _, _ ->
-            // 使用共享元素动画返回
             supportFinishAfterTransition()
         }
     }
 }
-

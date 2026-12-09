@@ -22,3 +22,5 @@ local.properties
 /.vscode/tasks.json
 /VSCODE_QUICKSTART.md
 /app/yande-reviewer-key.jks
+__pycache__/
+*.py[cod]

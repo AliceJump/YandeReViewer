@@ -2,7 +2,9 @@
     xmlns:tools="http://schemas.android.com/tools"
     tools:showIn="navigation_view">
 
-    <group android:checkableBehavior="single">
+    <group
+        android:id="@+id/group_browse"
+        android:checkableBehavior="single">
         <item
             android:id="@+id/nav_favorite_tags"
             android:icon="@drawable/ic_star_black_24dp"
@@ -19,5 +21,14 @@
             android:id="@+id/nav_history"
             android:icon="@drawable/ic_history_black_24dp"
             android:title="@string/history" />
+    </group>
+
+    <group
+        android:id="@+id/group_settings"
+        android:checkableBehavior="none">
+        <item
+            android:id="@+id/nav_network_settings"
+            android:icon="@drawable/ic_baseline_link_24"
+            android:title="@string/network_settings" />
     </group>
 </menu>

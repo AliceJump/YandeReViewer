@@ -10,18 +10,30 @@ import android.content.IntentFilter
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
+import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.AutoCompleteTextView
+import android.widget.EditText
+import android.widget.Filter
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +41,7 @@ import androidx.activity.viewModels
 import androidx.appcompat.app.ActionBarDrawerToggle
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.appcompat.widget.Toolbar
 import androidx.core.app.ActivityOptionsCompat
 import androidx.core.content.ContextCompat
@@ -45,14 +58,20 @@ import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.alicejump.yandeviewer.adapter.PostAdapter
 import com.alicejump.yandeviewer.data.BlacklistManager
-import com.alicejump.yandeviewer.data.FavoritesManager
 import com.alicejump.yandeviewer.data.BrowsingHistoryManager
 import com.alicejump.yandeviewer.data.DetailPostCache
+import com.alicejump.yandeviewer.data.FavoritesManager
 import com.alicejump.yandeviewer.model.Post
 import com.alicejump.yandeviewer.network.GitHubApiClient
 import com.alicejump.yandeviewer.network.GitHubRelease
+import com.alicejump.yandeviewer.network.NetworkClient
+import com.alicejump.yandeviewer.network.NetworkSettings
+import com.alicejump.yandeviewer.network.NetworkSettingsManager
+import com.alicejump.yandeviewer.network.ProxyMode
+import com.alicejump.yandeviewer.network.TrafficChannel
 import com.alicejump.yandeviewer.sync.ArtistSyncer
 import com.alicejump.yandeviewer.tool.downloadImage
+import com.alicejump.yandeviewer.utils.VersionUtils
 import com.alicejump.yandeviewer.utils.getArtistDisplayName
 import com.alicejump.yandeviewer.viewmodel.ArtistCache
 import com.alicejump.yandeviewer.viewmodel.PostViewModel
@@ -65,16 +84,17 @@ import com.google.android.material.chip.ChipGroup
 import com.google.android.material.floatingactionbutton.FloatingActionButton
 import com.google.android.material.navigation.NavigationView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
 
 @OptIn(ExperimentalPagingApi::class)
 class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelectedListener {
     private lateinit var tagChipGroup: ChipGroup
     private lateinit var drawerLayout: DrawerLayout
-    private var favoriteSource: List<Post> = emptyList()
     private val selectedTags = linkedSetOf<String>()
 
     private val postViewModel by viewModels<PostViewModel>()
@@ -93,7 +113,9 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
     private lateinit var fabRefresh: FloatingActionButton
 
     private lateinit var tagCompletionAdapter: ArrayAdapter<String>
+    @Volatile
     private var allAvailableTags: List<String> = emptyList()
+    private var completionJob: Job? = null
     private var downloadId: Long = 0
 
     private var lastClickTime: Long = 0
@@ -105,41 +127,77 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
     }
 
     private var currentMode = FeedMode.NORMAL
-    private fun loadFeed() {
+
+    private fun currentModeTitle(): String = when (currentMode) {
+        FeedMode.NORMAL -> getString(R.string.app_name)
+        FeedMode.FAVORITES -> getString(R.string.my_favorites)
+        FeedMode.HISTORY -> getString(R.string.history)
+    }
+
+    private fun selectedRatingCodes(): Set<String> {
+        val codes = linkedSetOf<String>()
+        if (ratingSCheckbox.isChecked) codes += "s"
+        if (ratingQCheckbox.isChecked) codes += "q"
+        if (ratingECheckbox.isChecked) codes += "e"
+        return codes
+    }
+
+    private fun buildServerQueryTags(): String {
         val queryTags = mutableListOf<String>()
         queryTags += selectedTags
-        if (ratingSCheckbox.isChecked) queryTags += "rating:s"
-        if (ratingQCheckbox.isChecked) queryTags += "rating:q"
-        if (ratingECheckbox.isChecked) queryTags += "rating:e"
+        val ratings = selectedRatingCodes()
+        when (ratings.size) {
+            1 -> queryTags += "rating:${ratings.first()}"
+            2 -> {
+                val excluded = (setOf("s", "q", "e") - ratings).first()
+                queryTags += "-rating:$excluded"
+            }
+            // 0 or 3 ratings selected -> all ratings allowed
+        }
+        return queryTags.joinToString(" ")
+    }
+
+    private fun loadFeed() {
+        val checkedRatings = selectedRatingCodes()
+        val activeBlacklist = BlacklistManager.getAll()
 
         when (currentMode) {
             FeedMode.NORMAL -> {
-                supportActionBar?.title = getString(R.string.app_name)
-                postViewModel.search(queryTags.joinToString(" "))
+                if (!postAdapter.isSelectionActive()) {
+                    supportActionBar?.title = getString(R.string.app_name)
+                }
+                val serverQuery = buildServerQueryTags()
+                if (!postViewModel.search(serverQuery)) {
+                    postAdapter.refresh()
+                }
             }
 
             FeedMode.FAVORITES -> {
-                supportActionBar?.title = getString(R.string.my_favorites)
+                if (!postAdapter.isSelectionActive()) {
+                    supportActionBar?.title = getString(R.string.my_favorites)
+                }
                 lifecycleScope.launch {
                     val all = FavoritesManager.getAll(this@MainActivity)
-                    val filtered = filterFavorites(all, queryTags)
+                    val filtered = filterLocalPosts(all, selectedTags, checkedRatings, activeBlacklist)
                     postAdapter.submitData(lifecycle, PagingData.from(filtered))
                 }
             }
 
             FeedMode.HISTORY -> {
-                supportActionBar?.title = getString(R.string.history)
+                if (!postAdapter.isSelectionActive()) {
+                    supportActionBar?.title = getString(R.string.history)
+                }
                 lifecycleScope.launch {
                     val all = BrowsingHistoryManager.getAll(this@MainActivity)
-                    val filtered = filterFavorites(all, queryTags)
+                    val filtered = filterLocalPosts(all, selectedTags, checkedRatings, activeBlacklist)
                     postAdapter.submitData(lifecycle, PagingData.from(filtered))
                 }
             }
         }
     }
+
     private fun switchMode(mode: FeedMode) {
         currentMode = mode
-
         postViewModel.enableSearch(mode == FeedMode.NORMAL)
 
         swipeRefreshLayout.isRefreshing = false
@@ -152,13 +210,6 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
         }
 
         loadFeed()
-    }
-
-    private fun isBlacklisted(post: Post): Boolean {
-        val blacklist = BlacklistManager.getAll()
-        if (blacklist.isEmpty()) return false
-        val postTags = post.tags.split(" ")
-        return postTags.any { it in blacklist }
     }
 
     private val onDownloadComplete: BroadcastReceiver = object : BroadcastReceiver() {
@@ -187,10 +238,13 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
         const val EXTRA_RATING_S = "extra_rating_s"
         const val EXTRA_RATING_Q = "extra_rating_Q"
         const val EXTRA_RATING_E = "extra_rating_e"
+        private const val COMPLETION_LIMIT = 40
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NetworkSettingsManager.initialize(this)
+        BlacklistManager.initialize(this)
         setContentView(R.layout.activity_main)
 
         val toolbar: Toolbar = findViewById(R.id.toolbar)
@@ -215,17 +269,29 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
         )
 
         setupViews()
+        restoreCheckboxStates()
         setupRecyclerView()
         setupSearch()
         setupBackPressedHandler()
 
+        // Ensure initial query reflects restored rating buttons if handleIntent did not already search
+        if (intent?.getStringExtra(NEW_SEARCH_TAG) == null) {
+            postViewModel.search(buildServerQueryTags())
+        }
+
         lifecycleScope.launch {
-            ArtistCache.initialize(this@MainActivity)
+            withContext(Dispatchers.IO) {
+                ArtistCache.initialize(this@MainActivity)
+            }
             ArtistSyncer.launchSync(this@MainActivity)
-            TagTypeCache.tagTypes.collect { tagMap ->
-                val newTags = tagMap.keys.toMutableList()
-                newTags.addAll(ArtistCache.getAllArtistNames())
-                allAvailableTags = newTags.distinct()
+            TagTypeCache.tagTypes.collectLatest { tagMap ->
+                val merged = withContext(Dispatchers.Default) {
+                    val set = LinkedHashSet<String>(tagMap.size + 16384)
+                    set.addAll(tagMap.keys)
+                    set.addAll(ArtistCache.getAllArtistNames())
+                    set.toList()
+                }
+                allAvailableTags = merged
             }
         }
 
@@ -235,7 +301,7 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
             postAdapter.loadStateFlow.collect { loadState ->
                 swipeRefreshLayout.isRefreshing =
                     currentMode == FeedMode.NORMAL &&
-                    loadState.refresh is androidx.paging.LoadState.Loading
+                        loadState.refresh is androidx.paging.LoadState.Loading
             }
         }
 
@@ -243,8 +309,9 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
     }
 
     override fun onDestroy() {
+        completionJob?.cancel()
         super.onDestroy()
-        unregisterReceiver(onDownloadComplete)
+        runCatching { unregisterReceiver(onDownloadComplete) }
     }
 
     private fun setupViews() {
@@ -279,10 +346,35 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
         ratingECheckbox.setOnClickListener { ratingListener() }
     }
 
-    private fun setupSearch() {
+    private fun restoreCheckboxStates() {
+        val prefs = getSharedPreferences("rating_state", MODE_PRIVATE)
+        ratingSCheckbox.isChecked = prefs.getBoolean(EXTRA_RATING_S, false)
+        ratingQCheckbox.isChecked = prefs.getBoolean(EXTRA_RATING_Q, false)
+        ratingECheckbox.isChecked = prefs.getBoolean(EXTRA_RATING_E, false)
+    }
 
-        tagCompletionAdapter =
-            ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, mutableListOf())
+    private fun createPassthroughCompletionAdapter(): ArrayAdapter<String> {
+        val backing = mutableListOf<String>()
+        return object : ArrayAdapter<String>(this, android.R.layout.simple_dropdown_item_1line, backing) {
+            private val passthroughFilter = object : Filter() {
+                override fun performFiltering(constraint: CharSequence?): FilterResults {
+                    return FilterResults().apply {
+                        values = backing.toList()
+                        count = backing.size
+                    }
+                }
+
+                override fun publishResults(constraint: CharSequence?, results: FilterResults?) {
+                    notifyDataSetChanged()
+                }
+            }
+
+            override fun getFilter(): Filter = passthroughFilter
+        }
+    }
+
+    private fun setupSearch() {
+        tagCompletionAdapter = createPassthroughCompletionAdapter()
         searchBox.setAdapter(tagCompletionAdapter)
         searchBox.threshold = 1
 
@@ -293,28 +385,68 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
             ) {
                 val text = searchBox.text.toString().trim()
                 if (text.isNotEmpty()) {
-                    addTag(text)
+                    text.split(Regex("\\s+")).filter { it.isNotBlank() }.forEach { addTag(it) }
                     searchBox.setText("")
                 }
                 performSearch()
                 true
-            } else false
+            } else {
+                false
+            }
         }
 
         searchBox.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                val word = s?.toString()?.trim() ?: return
-                tagCompletionAdapter.clear()
-                tagCompletionAdapter.addAll(allAvailableTags)
-                tagCompletionAdapter.filter.filter(word)
-                if (word.isNotEmpty()) searchBox.showDropDown()
+                val raw = s?.toString().orEmpty()
+                val token = raw.substringAfterLast(' ').trim()
+                completionJob?.cancel()
+                if (token.isEmpty()) {
+                    tagCompletionAdapter.clear()
+                    tagCompletionAdapter.notifyDataSetChanged()
+                    return
+                }
+                completionJob = lifecycleScope.launch {
+                    delay(120)
+                    val snapshot = allAvailableTags
+                    val matches = withContext(Dispatchers.Default) {
+                        val needle = token.lowercase()
+                        val prefixMatches = ArrayList<String>(COMPLETION_LIMIT)
+                        val containsMatches = ArrayList<String>(COMPLETION_LIMIT)
+                        for (candidate in snapshot) {
+                            val lower = candidate.lowercase()
+                            if (lower.startsWith(needle)) {
+                                prefixMatches.add(candidate)
+                                if (prefixMatches.size >= COMPLETION_LIMIT) break
+                            } else if (containsMatches.size < COMPLETION_LIMIT && lower.contains(needle)) {
+                                containsMatches.add(candidate)
+                            }
+                        }
+                        if (prefixMatches.size >= COMPLETION_LIMIT) {
+                            prefixMatches
+                        } else {
+                            (prefixMatches + containsMatches).take(COMPLETION_LIMIT)
+                        }
+                    }
+                    tagCompletionAdapter.clear()
+                    tagCompletionAdapter.addAll(matches)
+                    tagCompletionAdapter.notifyDataSetChanged()
+                    if (matches.isNotEmpty() && searchBox.hasFocus()) {
+                        searchBox.showDropDown()
+                    }
+                }
             }
         })
 
         searchBox.setOnItemClickListener { parent, _, position, _ ->
-            val tag = parent.getItemAtPosition(position) as String
+            val tag = parent.getItemAtPosition(position) as? String ?: return@setOnItemClickListener
+            val currentText = searchBox.text?.toString().orEmpty()
+            val prefixTokens = currentText.substringBeforeLast(' ', missingDelimiterValue = "")
+                .trim()
+                .split(Regex("\\s+"))
+                .filter { it.isNotBlank() }
+            prefixTokens.forEach { addTag(it) }
             addTag(tag)
             searchBox.setText("")
             performSearch()
@@ -352,7 +484,7 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
                     putExtra(EXTRA_RATING_E, ratingECheckbox.isChecked)
                 }
 
-                val transitionName = "image_transition_${'$'}{post.id}"
+                val transitionName = "image_transition_${post.id}"
                 imageView.transitionName = transitionName
                 intent.putExtra("transition_name", transitionName)
 
@@ -379,7 +511,6 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
                 val firstVisible = firstVisiblePositions.minOrNull() ?: 0
                 if (firstVisible > 0) {
                     fabScrollToTop.show()
-
                     if (currentMode == FeedMode.NORMAL) {
                         fabRefresh.show()
                     } else {
@@ -394,11 +525,7 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
     }
 
     private fun getPostGridSpanCount(): Int {
-        return if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-            3
-        } else {
-            2
-        }
+        return if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 3 else 2
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
@@ -421,10 +548,7 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
                 }
                 Toast.makeText(
                     this,
-                    getString(
-                        R.string.started_downloading_multiple_items,
-                        selectedPosts.size
-                    ),
+                    getString(R.string.started_downloading_multiple_items, selectedPosts.size),
                     Toast.LENGTH_SHORT
                 ).show()
                 postAdapter.clearSelection()
@@ -453,14 +577,16 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
     }
 
     private fun hideSelectionMenu() {
-        supportActionBar?.title = getString(R.string.app_name)
+        supportActionBar?.title = currentModeTitle()
         val menu = findViewById<Toolbar>(R.id.toolbar).menu
         menu.findItem(R.id.action_download)?.isVisible = false
         menu.findItem(R.id.action_copy_links)?.isVisible = false
     }
 
     private fun addTag(tag: String) {
-        val artistId = ArtistCache.getArtistId(tag)
+        val cleanTag = tag.trim()
+        if (cleanTag.isEmpty()) return
+        val artistId = ArtistCache.getArtistId(cleanTag)
         val artist = artistId?.let { ArtistCache.getArtist(it) }
 
         val originalName: String
@@ -470,8 +596,8 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
             originalName = artist.name
             displayName = getArtistDisplayName(artist)
         } else {
-            originalName = tag
-            displayName = tag
+            originalName = cleanTag
+            displayName = cleanTag
         }
 
         if (selectedTags.contains(originalName)) return
@@ -481,17 +607,16 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
             text = displayName
             isCloseIconVisible = true
 
-            val typeNum = if (artist != null) 1 else TagTypeCache.tagTypes.value[tag]
-
+            val typeNum = if (artist != null) 1 else TagTypeCache.tagTypes.value[cleanTag]
             val color = when {
-                tag.startsWith("rating:s") -> "#4CAF50".toColorInt()
-                tag.startsWith("rating:q") -> "#FFC107".toColorInt()
-                tag.startsWith("rating:e") -> "#F44336".toColorInt()
-                typeNum == 1 -> "#F06292".toColorInt() // Artist
-                typeNum == 3 -> "#BA68C8".toColorInt() // Copyright
-                typeNum == 4 -> "#7986CB".toColorInt() // Character
-                typeNum == 5 -> "#4DB6AC".toColorInt() // Style
-                typeNum == 0 -> "#90A4AE".toColorInt() // General
+                cleanTag.startsWith("rating:s") -> "#4CAF50".toColorInt()
+                cleanTag.startsWith("rating:q") -> "#FFC107".toColorInt()
+                cleanTag.startsWith("rating:e") -> "#F44336".toColorInt()
+                typeNum == 1 -> "#F06292".toColorInt()
+                typeNum == 3 -> "#BA68C8".toColorInt()
+                typeNum == 4 -> "#7986CB".toColorInt()
+                typeNum == 5 -> "#4DB6AC".toColorInt()
+                typeNum == 0 -> "#90A4AE".toColorInt()
                 else -> "#BDBDBD".toColorInt()
             }
 
@@ -506,8 +631,7 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
 
             setOnLongClickListener {
                 val clipboard = context.getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("Tag", originalName)
-                clipboard.setPrimaryClip(clip)
+                clipboard.setPrimaryClip(ClipData.newPlainText("Tag", originalName))
                 Toast.makeText(context, getString(R.string.tag_copied_to_clipboard), Toast.LENGTH_SHORT).show()
                 true
             }
@@ -517,21 +641,29 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
 
     private fun observeViewModels() {
         lifecycleScope.launch {
-            postViewModel.posts.collectLatest { pagingData ->
-                postAdapter.submitData(
-                    pagingData.filter { post ->
-                        !isBlacklisted(post)
-                    }
-                )
+            combine(postViewModel.posts, BlacklistManager.blacklistFlow) { pagingData, blacklist ->
+                pagingData.filter { post ->
+                    !BlacklistManager.isPostBlacklisted(post.tags, blacklist)
+                }
+            }.collectLatest { filteredPagingData ->
+                if (currentMode == FeedMode.NORMAL) {
+                    postAdapter.submitData(filteredPagingData)
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            BlacklistManager.blacklistFlow.collectLatest {
+                if (currentMode == FeedMode.FAVORITES || currentMode == FeedMode.HISTORY) {
+                    loadFeed()
+                }
             }
         }
 
         lifecycleScope.launch {
             updateViewModel.updateState.collect { state ->
                 when (state) {
-                    is UpdateCheckState.UpdateAvailable -> {
-                        showUpdateDialog(state.release)
-                    }
+                    is UpdateCheckState.UpdateAvailable -> showUpdateDialog(state.release)
                     is UpdateCheckState.Error -> {
                         Toast.makeText(
                             this@MainActivity,
@@ -539,29 +671,30 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
                             Toast.LENGTH_LONG
                         ).show()
                     }
-                    else -> {}
+                    else -> Unit
                 }
             }
         }
-
     }
 
-    private fun filterFavorites(
+    private fun filterLocalPosts(
         source: List<Post>,
-        tags: List<String>
+        tags: Set<String>,
+        ratings: Set<String>,
+        blacklist: Set<String>
     ): List<Post> {
-        if (tags.isEmpty()) return source
         return source.filter { post ->
+            if (BlacklistManager.isPostBlacklisted(post.tags, blacklist)) return@filter false
+            if (ratings.isNotEmpty() && ratings.size < 3 && post.rating.lowercase() !in ratings) {
+                return@filter false
+            }
+            if (tags.isEmpty()) return@filter true
+            val postTokens = post.tags.trim().split(Regex("\\s+")).toSet()
             tags.all { tag ->
                 when {
-                    tag.startsWith("rating:") -> {
-                        val r = tag.removePrefix("rating:")
-                        post.rating.equals(r, ignoreCase = true)
-                    }
-                    else -> {
-                        val postTags = post.tags.split(" ")
-                        postTags.contains(tag)
-                    }
+                    tag.startsWith("rating:") -> post.rating.equals(tag.removePrefix("rating:"), ignoreCase = true)
+                    tag.startsWith("-rating:") -> !post.rating.equals(tag.removePrefix("-rating:"), ignoreCase = true)
+                    else -> tag in postTokens
                 }
             }
         }
@@ -576,27 +709,38 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
 
     private fun showUpdateDialog(latestRelease: GitHubRelease) {
         lifecycleScope.launch {
-            val allReleases = withContext(Dispatchers.IO) {
-                GitHubApiClient.api.getAllReleases("AliceJump", "YandeReViewer")
-            }
             val currentVersion = try {
-                val pInfo = packageManager.getPackageInfo(packageName, 0)
-                pInfo.versionName ?: "0.0"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"
             } catch (_: Exception) {
-                "0.0"
+                "0.0.0"
             }
-            val newerReleases = allReleases
-                .filter { isVersionNewer(it.tagName, currentVersion) }
-                .sortedBy { it.tagName }
+            val changelog = withContext(Dispatchers.IO) {
+                try {
+                    val allReleases = GitHubApiClient.api.getAllReleases("AliceJump", "YandeReViewer")
+                    val newerReleases = allReleases
+                        .filter { VersionUtils.isNewerVersion(it.tagName, currentVersion) }
+                        .sortedWith { a, b ->
+                            when {
+                                VersionUtils.isNewerVersion(b.tagName, a.tagName) -> -1
+                                VersionUtils.isNewerVersion(a.tagName, b.tagName) -> 1
+                                else -> 0
+                            }
+                        }
+                    newerReleases.joinToString("\n\n") {
+                        getString(R.string.version_text, it.tagName, it.body)
+                    }
+                } catch (_: Exception) {
+                    getString(R.string.version_text, latestRelease.tagName, latestRelease.body)
+                }
+            }
 
-            val changelog = newerReleases.joinToString("\n\n") { getString(R.string.version_text, it.tagName, it.body) }
+            if (isFinishing || isDestroyed) return@launch
 
-            // 4️⃣ 弹出 Dialog
             AlertDialog.Builder(this@MainActivity)
-                .setTitle(getString(R.string.new_version_available, latestRelease.name))
-                .setMessage(changelog.ifEmpty { getString(R.string.no_changelog_available) })
+                .setTitle(getString(R.string.new_version_available, latestRelease.name.ifBlank { latestRelease.tagName }))
+                .setMessage(changelog.ifBlank { getString(R.string.no_changelog_available) })
                 .setPositiveButton(R.string.update_now) { dialog, _ ->
-                    val apkAsset = latestRelease.assets.firstOrNull { it.downloadUrl.endsWith(".apk") }
+                    val apkAsset = latestRelease.assets.firstOrNull { it.downloadUrl.endsWith(".apk", ignoreCase = true) }
                     if (apkAsset != null) {
                         startDownload(apkAsset.downloadUrl, latestRelease.tagName)
                     } else {
@@ -605,7 +749,7 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
                     dialog.dismiss()
                 }
                 .setNegativeButton(R.string.ignore_this_version) { dialog, _ ->
-                    updateViewModel.ignoreThisVersion(this@MainActivity, latestRelease.tagName.removePrefix("v"))
+                    updateViewModel.ignoreThisVersion(this@MainActivity, latestRelease.tagName)
                     dialog.dismiss()
                 }
                 .setNeutralButton(R.string.remind_me_in_7_days) { dialog, _ ->
@@ -617,21 +761,10 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
         }
     }
 
-    private fun isVersionNewer(version: String, current: String): Boolean {
-        val v1 = version.removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
-        val v2 = current.removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
-        for (i in 0 until maxOf(v1.size, v2.size)) {
-            val n1 = v1.getOrElse(i) { 0 }
-            val n2 = v2.getOrElse(i) { 0 }
-            if (n1 > n2) return true
-            if (n1 < n2) return false
-        }
-        return false
-    }
-
     private fun startDownload(url: String, version: String) {
         val downloadManager = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
-        val request = DownloadManager.Request(url.toUri()).setTitle(getString(R.string.yandereviewer_update))
+        val request = DownloadManager.Request(url.toUri())
+            .setTitle(getString(R.string.yandereviewer_update))
             .setDescription(getString(R.string.downloading_version, version))
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalFilesDir(
@@ -646,16 +779,21 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
             Toast.makeText(this, R.string.install_update_failed, Toast.LENGTH_SHORT).show()
             return
         }
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }.onFailure {
+            Toast.makeText(this, R.string.install_update_failed, Toast.LENGTH_SHORT).show()
         }
-        startActivity(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIntent(intent)
     }
 
@@ -664,12 +802,17 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
             ratingSCheckbox.isChecked = intent.getBooleanExtra(EXTRA_RATING_S, false)
             ratingQCheckbox.isChecked = intent.getBooleanExtra(EXTRA_RATING_Q, false)
             ratingECheckbox.isChecked = intent.getBooleanExtra(EXTRA_RATING_E, false)
+            saveCheckboxStates()
         }
         intent?.getStringExtra(NEW_SEARCH_TAG)?.let { tag ->
             selectedTags.clear()
             tagChipGroup.removeAllViews()
             addTag(tag)
-            performSearch()
+            if (currentMode != FeedMode.NORMAL) {
+                switchMode(FeedMode.NORMAL)
+            } else {
+                performSearch()
+            }
         }
     }
 
@@ -696,17 +839,240 @@ class MainActivity : AppCompatActivity(), NavigationView.OnNavigationItemSelecte
 
     override fun onNavigationItemSelected(item: MenuItem): Boolean {
         when (item.itemId) {
-            R.id.nav_favorite_tags -> {
-                startActivity(Intent(this, FavoriteTagsActivity::class.java))
-            }
-            R.id.nav_blacklist_tags -> {
-                startActivity(Intent(this, BlacklistActivity::class.java))
-            }
+            R.id.nav_favorite_tags -> startActivity(Intent(this, FavoriteTagsActivity::class.java))
+            R.id.nav_blacklist_tags -> startActivity(Intent(this, BlacklistActivity::class.java))
             R.id.nav_favorite_images -> switchMode(FeedMode.FAVORITES)
             R.id.nav_history -> switchMode(FeedMode.HISTORY)
+            R.id.nav_network_settings -> showNetworkSettingsDialog()
         }
         drawerLayout.closeDrawer(GravityCompat.START)
         return true
+    }
+
+    private fun showNetworkSettingsDialog() {
+        val current = NetworkSettingsManager.settings.value
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+
+        val modeTitle = TextView(this).apply {
+            text = getString(R.string.proxy_mode_label)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        }
+        root.addView(modeTitle)
+
+        val radioGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        val rbSystem = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = getString(R.string.proxy_mode_system)
+        }
+        val rbDirect = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = getString(R.string.proxy_mode_direct)
+        }
+        val rbHttp = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = getString(R.string.proxy_mode_http)
+        }
+        val rbSocks5 = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = getString(R.string.proxy_mode_socks5)
+        }
+        radioGroup.addView(rbSystem)
+        radioGroup.addView(rbDirect)
+        radioGroup.addView(rbHttp)
+        radioGroup.addView(rbSocks5)
+        root.addView(radioGroup)
+
+        when (current.mode) {
+            ProxyMode.SYSTEM -> radioGroup.check(rbSystem.id)
+            ProxyMode.DIRECT -> radioGroup.check(rbDirect.id)
+            ProxyMode.HTTP -> radioGroup.check(rbHttp.id)
+            ProxyMode.SOCKS5 -> radioGroup.check(rbSocks5.id)
+        }
+
+        val hostInput = EditText(this).apply {
+            hint = getString(R.string.proxy_host_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            setText(current.host.ifBlank { "127.0.0.1" })
+        }
+        val portInput = EditText(this).apply {
+            hint = getString(R.string.proxy_port_hint)
+            inputType = InputType.TYPE_CLASS_NUMBER
+            isSingleLine = true
+            setText(current.port?.toString() ?: "10809")
+        }
+        val customFieldsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(8))
+            addView(hostInput)
+            addView(portInput)
+        }
+        root.addView(customFieldsContainer)
+
+        fun selectedMode(): ProxyMode = when (radioGroup.checkedRadioButtonId) {
+            rbDirect.id -> ProxyMode.DIRECT
+            rbHttp.id -> ProxyMode.HTTP
+            rbSocks5.id -> ProxyMode.SOCKS5
+            else -> ProxyMode.SYSTEM
+        }
+
+        fun syncCustomFieldsVisibility() {
+            val custom = selectedMode() == ProxyMode.HTTP || selectedMode() == ProxyMode.SOCKS5
+            customFieldsContainer.visibility = if (custom) View.VISIBLE else View.GONE
+        }
+        syncCustomFieldsVisibility()
+        radioGroup.setOnCheckedChangeListener { _, _ -> syncCustomFieldsVisibility() }
+
+        val directMediaSwitch = SwitchCompat(this).apply {
+            text = getString(R.string.direct_media_title)
+            isChecked = current.directMedia
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        val directMediaSummary = TextView(this).apply {
+            text = getString(R.string.direct_media_summary)
+            textSize = 12.5f
+            alpha = 0.8f
+            setPadding(0, 0, 0, dp(12))
+        }
+        root.addView(directMediaSwitch)
+        root.addView(directMediaSummary)
+
+        val probeStatusText = TextView(this).apply {
+            textSize = 12.5f
+            visibility = View.GONE
+            setPadding(0, dp(4), 0, dp(8))
+        }
+
+        fun buildDraftSettings(): NetworkSettings {
+            val mode = selectedMode()
+            val custom = mode == ProxyMode.HTTP || mode == ProxyMode.SOCKS5
+            val host = if (custom) hostInput.text?.toString().orEmpty().trim() else ""
+            val port = if (custom) portInput.text?.toString().orEmpty().trim().toIntOrNull() else null
+            return NetworkSettings(
+                mode = mode,
+                host = host,
+                port = port,
+                directMedia = directMediaSwitch.isChecked
+            ).validate()
+        }
+
+        fun routeDescription(settings: NetworkSettings, channel: TrafficChannel): String {
+            return when (val effective = settings.effectiveMode(channel)) {
+                ProxyMode.DIRECT -> "DIRECT"
+                ProxyMode.SYSTEM -> "SYSTEM"
+                ProxyMode.HTTP, ProxyMode.SOCKS5 -> "${effective.name} ${settings.host}:${settings.port}"
+            }
+        }
+
+        val buttonRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.START
+        }
+        val btnTestApi = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = getString(R.string.test_api_connection)
+        }
+        val btnTestCdn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = getString(R.string.test_cdn_connection)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(8)
+            }
+        }
+        buttonRow.addView(btnTestApi)
+        buttonRow.addView(btnTestCdn)
+        root.addView(buttonRow)
+        root.addView(probeStatusText)
+
+        var probeJob: Job? = null
+
+        btnTestApi.setOnClickListener {
+            val draft = try {
+                buildDraftSettings()
+            } catch (e: IllegalArgumentException) {
+                probeStatusText.visibility = View.VISIBLE
+                probeStatusText.text = e.message
+                return@setOnClickListener
+            }
+            probeJob?.cancel()
+            probeStatusText.visibility = View.VISIBLE
+            probeStatusText.text = getString(R.string.network_probe_testing)
+            probeJob = lifecycleScope.launch {
+                val res = NetworkClient.probeApi(draft)
+                val route = routeDescription(draft, TrafficChannel.API)
+                probeStatusText.text = if (res.success) {
+                    getString(R.string.network_probe_api_ok, route, res.detail)
+                } else {
+                    getString(R.string.network_probe_api_fail, route, res.detail)
+                }
+            }
+        }
+
+        btnTestCdn.setOnClickListener {
+            val draft = try {
+                buildDraftSettings()
+            } catch (e: IllegalArgumentException) {
+                probeStatusText.visibility = View.VISIBLE
+                probeStatusText.text = e.message
+                return@setOnClickListener
+            }
+            probeJob?.cancel()
+            probeStatusText.visibility = View.VISIBLE
+            probeStatusText.text = getString(R.string.network_probe_testing)
+            probeJob = lifecycleScope.launch {
+                val res = NetworkClient.probeMediaCdn(draft)
+                val route = routeDescription(draft, TrafficChannel.MEDIA)
+                probeStatusText.text = if (res.success) {
+                    getString(R.string.network_probe_cdn_ok, route, res.detail)
+                } else {
+                    getString(R.string.network_probe_cdn_fail, route, res.detail)
+                }
+            }
+        }
+
+        val scrollView = ScrollView(this).apply {
+            addView(root)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.network_settings)
+            .setView(scrollView)
+            .setPositiveButton(R.string.save_settings, null)
+            .setNegativeButton(android.R.string.cancel) { _, _ ->
+                probeJob?.cancel()
+            }
+            .setOnDismissListener {
+                probeJob?.cancel()
+            }
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                try {
+                    val saved = NetworkSettingsManager.update(this, buildDraftSettings())
+                    Toast.makeText(this, R.string.network_settings_saved, Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                    if (currentMode == FeedMode.NORMAL && saved != current) {
+                        postAdapter.refresh()
+                    }
+                } catch (e: IllegalArgumentException) {
+                    probeStatusText.visibility = View.VISIBLE
+                    probeStatusText.text = e.message
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun setupBackPressedHandler() {

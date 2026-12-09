@@ -5,13 +5,13 @@ from pathlib import Path
 import os
 import requests
 
-repo_full = os.getenv("GITHUB_REPOSITORY", "AliceJump/ok-end-field")
+repo_full = os.getenv("GITHUB_REPOSITORY", "AliceJump/YandeReViewer")
 
 if "/" in repo_full:
     OWNER, REPO = repo_full.split("/", 1)
 else:
     OWNER = "AliceJump"
-    REPO = "ok-end-field"
+    REPO = "YandeReViewer"
     
 TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 
@@ -20,7 +20,7 @@ OUTPUT_FILE = ASSETS_DIR / "downloads.svg"
 
 HEADERS = {
     "Accept": "application/vnd.github+json",
-    "User-Agent": "ok-end-field-download-stats",
+    "User-Agent": "YandeReViewer-download-stats",
 }
 
 if TOKEN:
@@ -84,7 +84,6 @@ def escape(text: str) -> str:
 def generate_svg(items):
     width = 520
 
-    # ✅ 压缩布局（关键优化）
     header_height = 64
     row_height = 32
     padding_bottom = 18
@@ -114,16 +113,13 @@ def generate_svg(items):
         f'viewBox="0 0 {width} {height}">'
     )
 
-    # background
     svg.append('<rect width="100%" height="100%" rx="16" fill="#0b1220"/>')
 
-    # border
     svg.append(
         f'<rect x="1" y="1" width="{width-2}" height="{height-2}" '
         f'rx="15" fill="none" stroke="#1f2937"/>'
     )
 
-    # title
     svg.append(
         '<text x="24" y="38" fill="#e5e7eb" '
         'font-size="20" font-weight="700" '
@@ -132,7 +128,6 @@ def generate_svg(items):
         '</text>'
     )
 
-    # subtitle
     svg.append(
         f'<text x="24" y="56" fill="#94a3b8" '
         f'font-size="12" font-family="Segoe UI, Arial">'
@@ -140,7 +135,6 @@ def generate_svg(items):
         '</text>'
     )
 
-    # first row y（✔️ 关键修复：往上提）
     y = 88
 
     for i, (month, downloads) in enumerate(items):
@@ -148,14 +142,12 @@ def generate_svg(items):
         bar_width = max(2, int(percent * bar_max_width))
         color = colors[i % len(colors)]
 
-        # month text
         svg.append(
             f'<text x="24" y="{y}" fill="#e2e8f0" '
             f'font-size="13" font-family="Segoe UI, Arial">'
             f'{escape(month)}</text>'
         )
 
-        # number
         svg.append(
             f'<text x="500" y="{y}" fill="#cbd5e1" '
             f'font-size="13" text-anchor="end" '
@@ -163,14 +155,12 @@ def generate_svg(items):
             f'{downloads:,}</text>'
         )
 
-        # background bar
         svg.append(
             f'<rect x="{bar_x}" y="{y-10}" '
             f'width="{bar_max_width}" height="10" '
             f'rx="5" fill="#1f2937"/>'
         )
 
-        # value bar
         svg.append(
             f'<rect x="{bar_x-4}" y="{y-10}" '
             f'width="{bar_width}" height="10" '

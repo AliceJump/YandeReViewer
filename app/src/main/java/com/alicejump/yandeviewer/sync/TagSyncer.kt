@@ -7,6 +7,7 @@ import com.alicejump.yandeviewer.viewmodel.TagTypeCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -17,25 +18,26 @@ private const val TAG = "TagSyncer"
 object TagSyncer {
 
     private val isSyncing = AtomicBoolean(false)
-    // Batch writes to reduce I/O pressure while avoiding excessive in-memory accumulation.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private const val BATCH_WRITE_THRESHOLD = 1500
 
     fun launchSync(context: Context) {
+        val appContext = context.applicationContext
         if (isSyncing.getAndSet(true)) {
             Log.d(TAG, "Already syncing, skip launch")
             return
         }
 
-        CoroutineScope(Dispatchers.IO).launch {
+        scope.launch {
             try {
-                val lastSavedId = TagTypeCache.getLastSyncedId(context)
-                Log.d(TAG, "🔄 TagSync started, lastSavedId=$lastSavedId")
+                TagTypeCache.awaitInitialized(appContext)
+                val lastSavedId = TagTypeCache.getLastSyncedId(appContext)
+                Log.d(TAG, "TagSync started, lastSavedId=$lastSavedId")
 
-                var lastNewId: Long = lastSavedId  // ← 改为记录最后的新ID
+                var highestNewId: Long = lastSavedId
                 var page = 1
                 var syncCompletedSuccessfully = false
 
-                // 👉【新增】全量暂存区
                 val totalNewTags = mutableMapOf<String, Int>()
                 var foundAnyNewTags = false
 
@@ -43,47 +45,37 @@ object TagSyncer {
                     val tagsFromApi = try {
                         RetrofitClient.api.getTagsByPage(page = page)
                     } catch (e: Exception) {
-                        Log.e(TAG, "❌ API error on page $page", e)
+                        Log.e(TAG, "API error on page $page", e)
                         break
                     }
 
                     if (tagsFromApi.isEmpty()) {
-                        Log.d(TAG, "✅ API returned empty on page $page, sync completed")
                         syncCompletedSuccessfully = true
                         break
                     }
 
-                    Log.d(TAG, "📄 Page $page: ${tagsFromApi.size} tags from API")
-
                     var newTagsFoundInPage = false
-
                     tagsFromApi.forEach { tag ->
-
-                        // ✅ 只处理真正的新标签
-                        if (tag.id > lastSavedId) {  // ← 改为 > 而非 >=
-
+                        if (tag.id > lastSavedId) {
                             newTagsFoundInPage = true
                             foundAnyNewTags = true
-                            lastNewId = tag.id.toLong()  // 持续更新最新的ID
-
-                            // ✅ 只把新标签放入
+                            highestNewId = maxOf(highestNewId, tag.id.toLong())
                             totalNewTags[tag.name] = tag.type
                         }
                     }
 
-                    Log.d(TAG, "   New tags in this page: ${totalNewTags.size} accumulated")
-
+                    val minIdInPage = tagsFromApi.minOfOrNull { it.id.toLong() }
                     val maxIdInPage = tagsFromApi.maxOfOrNull { it.id.toLong() }
-                    if (!newTagsFoundInPage && (page == 1 || (maxIdInPage != null && maxIdInPage < lastSavedId))) {
-                        Log.d(TAG, "✅ No new tags found and maxId < lastSavedId, sync completed")
+                    if (!newTagsFoundInPage ||
+                        (minIdInPage != null && minIdInPage <= lastSavedId) ||
+                        (maxIdInPage != null && maxIdInPage <= lastSavedId)
+                    ) {
                         syncCompletedSuccessfully = true
                         break
                     }
 
-                    // Batch writes to avoid losing all fetched data on mid-sync failure.
                     if (totalNewTags.size >= BATCH_WRITE_THRESHOLD) {
-                        Log.d(TAG, "💾 Batch write: ${totalNewTags.size} tags")
-                        TagTypeCache.addTags(context, totalNewTags)
+                        TagTypeCache.addTags(appContext, totalNewTags.toMap())
                         totalNewTags.clear()
                     }
 
@@ -92,25 +84,17 @@ object TagSyncer {
                 }
 
                 if (totalNewTags.isNotEmpty()) {
-                    Log.d(TAG, "💾 Final batch write: ${totalNewTags.size} tags")
-                    TagTypeCache.addTags(context, totalNewTags)
+                    TagTypeCache.addTags(appContext, totalNewTags.toMap())
                 }
-                // Advance last_id only after a full successful scan to avoid skipping data after interruptions.
-                if (syncCompletedSuccessfully && foundAnyNewTags && lastNewId > lastSavedId) {
-                    Log.d(TAG, "📝 Update lastSyncedId from $lastSavedId to $lastNewId")
-                    TagTypeCache.updateLastSyncedId(context, lastNewId)
+                if (syncCompletedSuccessfully && foundAnyNewTags && highestNewId > lastSavedId) {
+                    TagTypeCache.updateLastSyncedId(appContext, highestNewId)
                 }
-
-                Log.d(TAG, "✅ Sync logic complete, flushing...")
-
             } catch (e: Exception) {
-                Log.e(TAG, "❌ Exception in sync", e)
+                Log.e(TAG, "Exception in sync", e)
             } finally {
                 withContext(NonCancellable) {
-                    Log.d(TAG, "🔒 Final flush...")
-                    TagTypeCache.flushNow(context)
+                    TagTypeCache.flushNow(appContext)
                 }
-                Log.d(TAG, "🏁 TagSync finished")
                 isSyncing.set(false)
             }
         }

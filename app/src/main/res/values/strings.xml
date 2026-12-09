@@ -87,4 +87,23 @@
     <string name="filter_character">Character</string>
     <string name="post_link_copied">Post link copied</string>
     <string name="source_link_copied">Source link copied</string>
+    <string name="network_settings">Network &amp; Proxy Settings</string>
+    <string name="proxy_mode_label">API / Metadata Proxy Mode</string>
+    <string name="proxy_mode_system">Follow System Proxy</string>
+    <string name="proxy_mode_direct">Global Direct (No Proxy)</string>
+    <string name="proxy_mode_http">HTTP Proxy</string>
+    <string name="proxy_mode_socks5">SOCKS5 Proxy</string>
+    <string name="proxy_host_hint">Proxy Host (e.g. 127.0.0.1)</string>
+    <string name="proxy_port_hint">Proxy Port (e.g. 10809)</string>
+    <string name="direct_media_title">Force Direct Connection for Images (CDN)</string>
+    <string name="direct_media_summary">Route post/tag data through proxy while loading &amp; saving images directly from CDN</string>
+    <string name="test_api_connection">Test API</string>
+    <string name="test_cdn_connection">Test Image CDN</string>
+    <string name="save_settings">Save</string>
+    <string name="network_settings_saved">Network settings saved</string>
+    <string name="network_probe_testing">Testing connection…</string>
+    <string name="network_probe_api_ok">API reachable (%1$s): %2$s</string>
+    <string name="network_probe_api_fail">API failed (%1$s): %2$s</string>
+    <string name="network_probe_cdn_ok">Image CDN reachable (%1$s): %2$s</string>
+    <string name="network_probe_cdn_fail">Image CDN failed (%1$s): %2$s</string>
 </resources>

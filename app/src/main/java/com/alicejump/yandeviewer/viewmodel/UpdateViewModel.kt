@@ -8,13 +8,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.alicejump.yandeviewer.network.GitHubApiClient
 import com.alicejump.yandeviewer.network.GitHubRelease
+import com.alicejump.yandeviewer.utils.VersionUtils
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
-/**
- * Sealed interface for representing the state of an update check.
- */
 sealed interface UpdateCheckState {
     object Idle : UpdateCheckState
     object Checking : UpdateCheckState
@@ -33,9 +31,10 @@ class UpdateViewModel : ViewModel() {
     }
 
     fun checkForUpdate(context: Context, owner: String, repo: String) {
-        val currentVersion = getCurrentVersion(context)
+        val appContext = context.applicationContext
+        val currentVersion = getCurrentVersion(appContext)
         if (currentVersion.endsWith("-local")) {
-            _updateState.value = UpdateCheckState.NoUpdate // Don't check for updates on local builds
+            _updateState.value = UpdateCheckState.NoUpdate
             return
         }
 
@@ -43,23 +42,18 @@ class UpdateViewModel : ViewModel() {
             _updateState.value = UpdateCheckState.Checking
             try {
                 val latestRelease = GitHubApiClient.api.getLatestRelease(owner, repo)
-                val latestVersionName = latestRelease.tagName.removePrefix("v")
+                val latestVersionName = latestRelease.tagName.removePrefix("v").removePrefix("V")
 
-                // Check user preferences
-                val prefs = getPrefs(context)
+                val prefs = getPrefs(appContext)
                 val ignoredVersion = prefs.getString("ignored_version", null)
                 val snoozeUntil = prefs.getLong("snooze_until", 0)
 
-                if (ignoredVersion == latestVersionName) {
-                    _updateState.value = UpdateCheckState.NoUpdate
-                    return@launch
-                }
-                if (System.currentTimeMillis() < snoozeUntil) {
+                if (ignoredVersion == latestVersionName || System.currentTimeMillis() < snoozeUntil) {
                     _updateState.value = UpdateCheckState.NoUpdate
                     return@launch
                 }
 
-                if (isNewerVersion(latestVersionName, currentVersion)) {
+                if (VersionUtils.isNewerVersion(latestVersionName, currentVersion)) {
                     _updateState.value = UpdateCheckState.UpdateAvailable(latestRelease)
                 } else {
                     _updateState.value = UpdateCheckState.NoUpdate
@@ -79,7 +73,7 @@ class UpdateViewModel : ViewModel() {
 
     fun ignoreThisVersion(context: Context, version: String) {
         getPrefs(context).edit {
-            putString("ignored_version", version)
+            putString("ignored_version", version.removePrefix("v").removePrefix("V"))
         }
     }
 
@@ -87,13 +81,7 @@ class UpdateViewModel : ViewModel() {
         return try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.0.0"
         } catch (_: PackageManager.NameNotFoundException) {
-            "0.0.0" // Should not happen
+            "0.0.0"
         }
-    }
-
-    private fun isNewerVersion(latest: String, current: String): Boolean {
-        // This is a simplified version comparison. For production apps, a more robust
-        // version comparison logic (handling more complex version strings) is recommended.
-        return latest > current
     }
 }

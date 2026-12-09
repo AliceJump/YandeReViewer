@@ -5,23 +5,27 @@ import android.os.Bundle
 import android.view.Menu
 import android.view.MenuItem
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
+import androidx.lifecycle.lifecycleScope
+import androidx.paging.PagingData
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.alicejump.yandeviewer.adapter.PostAdapter
+import com.alicejump.yandeviewer.data.BlacklistManager
 import com.alicejump.yandeviewer.data.BrowsingHistoryManager
 import com.alicejump.yandeviewer.data.DetailPostCache
-import androidx.paging.PagingData
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.lifecycle.lifecycleScope
+import com.alicejump.yandeviewer.model.Post
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 class BrowsingHistoryActivity : AppCompatActivity() {
 
     private lateinit var recyclerView: RecyclerView
     private lateinit var postAdapter: PostAdapter
+    private var visibleHistory: List<Post> = emptyList()
 
     private val detailActivityLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -35,6 +39,7 @@ class BrowsingHistoryActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BlacklistManager.initialize(this)
         setContentView(R.layout.activity_browsing_history)
 
         val appBarLayout = findViewById<com.google.android.material.appbar.AppBarLayout>(R.id.appBarLayout)
@@ -49,7 +54,7 @@ class BrowsingHistoryActivity : AppCompatActivity() {
 
         postAdapter = PostAdapter(
             onPostClick = { post, position, imageView ->
-                val posts = BrowsingHistoryManager.getAll(this)
+                val posts = visibleHistory
                 val intent = Intent(this, DetailActivity::class.java).apply {
                     putExtra(DetailActivity.EXTRA_POSTS_CACHE_KEY, DetailPostCache.put(posts))
                     putExtra(DetailActivity.EXTRA_POST_ID, post.id)
@@ -73,18 +78,21 @@ class BrowsingHistoryActivity : AppCompatActivity() {
         recyclerView.layoutManager = GridLayoutManager(this, 2)
         recyclerView.adapter = postAdapter
 
-        loadHistory()
+        lifecycleScope.launch {
+            BlacklistManager.blacklistFlow.collectLatest { blacklist ->
+                refreshVisibleHistory(blacklist)
+            }
+        }
     }
 
-    private fun loadHistory() {
-        lifecycleScope.launch {
-            val history = BrowsingHistoryManager.getAll(this@BrowsingHistoryActivity)
-            if (history.isEmpty()) {
-                Toast.makeText(this@BrowsingHistoryActivity, R.string.no_history_yet, Toast.LENGTH_SHORT).show()
-                postAdapter.submitData(lifecycle, PagingData.empty())
-            } else {
-                postAdapter.submitData(lifecycle, PagingData.from(history))
-            }
+    private suspend fun refreshVisibleHistory(blacklist: Set<String> = BlacklistManager.getAll()) {
+        val rawHistory = BrowsingHistoryManager.getAll(this@BrowsingHistoryActivity)
+        visibleHistory = rawHistory.filter { !BlacklistManager.isPostBlacklisted(it.tags, blacklist) }
+        if (rawHistory.isEmpty()) {
+            Toast.makeText(this@BrowsingHistoryActivity, R.string.no_history_yet, Toast.LENGTH_SHORT).show()
+            postAdapter.submitData(lifecycle, PagingData.empty())
+        } else {
+            postAdapter.submitData(lifecycle, PagingData.from(visibleHistory))
         }
     }
 
@@ -108,6 +116,7 @@ class BrowsingHistoryActivity : AppCompatActivity() {
             .setMessage(R.string.clear_history_confirm)
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 BrowsingHistoryManager.clearAll(this)
+                visibleHistory = emptyList()
                 lifecycleScope.launch {
                     postAdapter.submitData(lifecycle, PagingData.empty())
                 }
