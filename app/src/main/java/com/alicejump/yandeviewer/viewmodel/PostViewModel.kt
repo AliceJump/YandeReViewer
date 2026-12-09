@@ -30,8 +30,14 @@ class PostViewModel : ViewModel() {
         }
         .cachedIn(viewModelScope)
 
-    fun search(query: String) {
+    /**
+     * Updates the query and returns true if a new query was emitted (triggering a new Pager),
+     * or false if the query string was identical so the caller can invoke `postAdapter.refresh()`.
+     */
+    fun search(query: String): Boolean {
+        val changed = _query.value != query
         _query.value = query
+        return changed
     }
 
     fun enableSearch(enable: Boolean) {

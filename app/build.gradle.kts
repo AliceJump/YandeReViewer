@@ -1,4 +1,3 @@
-import java.io.File
 import java.util.Properties
 
 plugins {
@@ -8,12 +7,33 @@ plugins {
     id("kotlin-parcelize")
 }
 
-// Load local.properties if it exists
 val localProperties = Properties()
 val localPropertiesFile = rootProject.file("local.properties")
 if (localPropertiesFile.exists()) {
     localProperties.load(localPropertiesFile.inputStream())
 }
+
+val rawAppVersionName = (project.findProperty("appVersionName") as? String)?.trim().orEmpty().ifEmpty { "1.0.0-local" }
+
+fun computeDynamicVersionCode(version: String): Int {
+    val clean = version.removePrefix("v").removePrefix("V").substringBefore('-').substringBefore('+')
+    val rawParts = clean.split('.')
+    val firstNum = rawParts.firstOrNull()?.toIntOrNull() ?: return 1_000_058
+    val major = firstNum.coerceAtLeast(0)
+    val minor = rawParts.getOrElse(1) { "0" }.toIntOrNull()?.coerceIn(0, 999) ?: 0
+    val patch = rawParts.getOrElse(2) { "0" }.toIntOrNull()?.coerceIn(0, 999) ?: 0
+    return (major * 1_000_000 + minor * 1_000 + patch).coerceAtLeast(1)
+}
+
+val storeFilePath = System.getenv("SIGNING_KEY_STORE_PATH") ?: localProperties.getProperty("signing.keystore.path")
+val storePasswordVal = System.getenv("SIGNING_STORE_PASSWORD") ?: localProperties.getProperty("signing.store.password")
+val keyAliasVal = System.getenv("SIGNING_KEY_ALIAS") ?: localProperties.getProperty("signing.key.alias")
+val keyPasswordVal = System.getenv("SIGNING_KEY_PASSWORD") ?: localProperties.getProperty("signing.key.password")
+val hasReleaseSigning = !storeFilePath.isNullOrBlank() &&
+    !storePasswordVal.isNullOrBlank() &&
+    !keyAliasVal.isNullOrBlank() &&
+    !keyPasswordVal.isNullOrBlank() &&
+    file(storeFilePath).exists()
 
 android {
     namespace = "com.alicejump.yandeviewer"
@@ -21,17 +41,11 @@ android {
 
     signingConfigs {
         create("release") {
-            // Priority: System Env (for CI) > local.properties (for local machine)
-            val storeFilePath = System.getenv("SIGNING_KEY_STORE_PATH") ?: localProperties.getProperty("signing.keystore.path")
-            val storePassword = System.getenv("SIGNING_STORE_PASSWORD") ?: localProperties.getProperty("signing.store.password")
-            val keyAlias = System.getenv("SIGNING_KEY_ALIAS") ?: localProperties.getProperty("signing.key.alias")
-            val keyPassword = System.getenv("SIGNING_KEY_PASSWORD") ?: localProperties.getProperty("signing.key.password")
-
-            if (storeFilePath != null && storePassword != null && keyAlias != null && keyPassword != null) {
-                storeFile = file(storeFilePath)
-                this.storePassword = storePassword
-                this.keyAlias = keyAlias
-                this.keyPassword = keyPassword
+            if (hasReleaseSigning) {
+                storeFile = file(storeFilePath!!)
+                storePassword = storePasswordVal
+                keyAlias = keyAliasVal
+                keyPassword = keyPasswordVal
             }
         }
     }
@@ -40,9 +54,8 @@ android {
         applicationId = "com.alicejump.yandeviewer"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        // Read version name from gradle.properties
-        versionName = project.property("appVersionName") as String
+        versionCode = computeDynamicVersionCode(rawAppVersionName)
+        versionName = rawAppVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -54,11 +67,18 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
-            // Also use the release signing config for debug builds
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
     compileOptions {

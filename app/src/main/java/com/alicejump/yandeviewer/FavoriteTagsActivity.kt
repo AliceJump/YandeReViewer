@@ -12,16 +12,18 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import com.alicejump.yandeviewer.adapter.FavoriteTagAdapter
 import com.alicejump.yandeviewer.adapter.FavoriteTagItem
+import com.alicejump.yandeviewer.data.BlacklistManager
 import com.alicejump.yandeviewer.data.DetailPostCache
 import com.alicejump.yandeviewer.data.FavoriteTagsManager
 import com.alicejump.yandeviewer.network.RetrofitClient
-import com.alicejump.yandeviewer.viewmodel.ArtistCache
 import com.alicejump.yandeviewer.utils.getArtistDisplayName
+import com.alicejump.yandeviewer.viewmodel.ArtistCache
 import com.alicejump.yandeviewer.viewmodel.TagTypeCache
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -33,11 +35,11 @@ class FavoriteTagsActivity : AppCompatActivity() {
     private lateinit var filterChipGroup: ChipGroup
 
     private var currentItems = mutableListOf<FavoriteTagItem>()
-    // 当前筛选类型：-1=全部，1=Artist，3=Copyright，4=Character
     private var currentFilterType: Int = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BlacklistManager.initialize(this)
         setContentView(R.layout.activity_favorite_tags)
 
         val appBarLayout = findViewById<com.google.android.material.appbar.AppBarLayout>(R.id.appBarLayout)
@@ -71,6 +73,12 @@ class FavoriteTagsActivity : AppCompatActivity() {
         )
         recyclerView.adapter = adapter
 
+        lifecycleScope.launch {
+            BlacklistManager.blacklistFlow.collectLatest {
+                applyFilter()
+            }
+        }
+
         loadFavoriteTags()
     }
 
@@ -100,20 +108,26 @@ class FavoriteTagsActivity : AppCompatActivity() {
 
     private fun applyFilter() {
         val allTagTypes = TagTypeCache.tagTypes.value
-        val filtered = if (currentFilterType == -1) {
-            currentItems.toList()
-        } else {
-            currentItems.filter { item ->
-                val type = allTagTypes[item.tag] ?: -1
-                type == currentFilterType
+        val activeBlacklist = BlacklistManager.getAll()
+        val snapshot = synchronized(currentItems) { currentItems.toList() }
+        val filtered = snapshot
+            .filter { item ->
+                !BlacklistManager.contains(item.tag) &&
+                    (currentFilterType == -1 || (allTagTypes[item.tag] ?: -1) == currentFilterType)
             }
-        }
+            .map { item ->
+                if (activeBlacklist.isEmpty()) item
+                else item.copy(
+                    previewPosts = item.previewPosts.filter { post ->
+                        !BlacklistManager.isPostBlacklisted(post.tags, activeBlacklist)
+                    }
+                )
+            }
         adapter.submitList(filtered)
     }
 
     private fun loadFavoriteTags() {
         lifecycleScope.launch {
-            // 1. 极其轻量级的初始化：直接读取标签字符串，不做任何转换
             val favoriteTags = withContext(Dispatchers.IO) {
                 FavoriteTagsManager.getAllTags(this@FavoriteTagsActivity)
             }
@@ -124,13 +138,12 @@ class FavoriteTagsActivity : AppCompatActivity() {
                 return@launch
             }
 
-            // 2. 瞬间渲染基础框架（displayName 直接用 tag 名）
-            currentItems = favoriteTags.map {
-                FavoriteTagItem(it, it, emptyList(), isLoading = true)
-            }.toMutableList()
+            synchronized(currentItems) {
+                currentItems = favoriteTags.map {
+                    FavoriteTagItem(it, it, emptyList(), isLoading = true)
+                }.toMutableList()
+            }
             applyFilter()
-
-            // 3. 在后台逐个"增强"信息（如查询艺术家实名）并加载图片
             startAsyncEnhancementAndLoading()
         }
     }
@@ -139,10 +152,10 @@ class FavoriteTagsActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val updatedIndices = ConcurrentHashMap.newKeySet<Int>()
             val allTagTypes = TagTypeCache.tagTypes.value
+            val itemsSnapshot = synchronized(currentItems) { currentItems.toList() }
 
-            currentItems.forEachIndexed { index, item ->
+            itemsSnapshot.forEachIndexed { index, item ->
                 launch(Dispatchers.Default) {
-                    // A. 增强信息解析（实名等）
                     val type = allTagTypes[item.tag] ?: -1
                     val displayName = if (type == 1) {
                         val artistId = ArtistCache.getArtistId(item.tag)
@@ -152,25 +165,26 @@ class FavoriteTagsActivity : AppCompatActivity() {
                         item.tag
                     }
 
-                    // B. 加载图片
                     val posts = try {
                         RetrofitClient.api.getPosts(tags = item.tag, limit = 10, page = 1)
-                    } catch (e: Exception) {
+                            .filter { !BlacklistManager.isPostBlacklisted(it.tags) }
+                    } catch (_: Exception) {
                         emptyList()
                     }
 
                     synchronized(currentItems) {
-                        currentItems[index] = currentItems[index].copy(
-                            displayName = displayName,
-                            previewPosts = posts,
-                            isLoading = false
-                        )
+                        if (index in currentItems.indices) {
+                            currentItems[index] = currentItems[index].copy(
+                                displayName = displayName,
+                                previewPosts = posts,
+                                isLoading = false
+                            )
+                        }
                     }
                     updatedIndices.add(index)
                 }
             }
 
-            // 4. 批量刷新 UI 循环
             while (true) {
                 if (updatedIndices.isNotEmpty()) {
                     updatedIndices.clear()
@@ -178,7 +192,8 @@ class FavoriteTagsActivity : AppCompatActivity() {
                         applyFilter()
                     }
                 }
-                if (currentItems.none { it.isLoading } && updatedIndices.isEmpty()) break
+                val done = synchronized(currentItems) { currentItems.none { it.isLoading } }
+                if (done && updatedIndices.isEmpty()) break
                 delay(300)
             }
         }

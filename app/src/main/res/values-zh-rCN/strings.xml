@@ -87,4 +87,23 @@
     <string name="tag_favorited_chip_desc">已收藏标签</string>
     <string name="post_link_copied">帖子链接已复制到剪贴板</string>
     <string name="source_link_copied">来源链接已复制到剪贴板</string>
+    <string name="network_settings">网络与代理设置</string>
+    <string name="proxy_mode_label">数据与 API 代理模式</string>
+    <string name="proxy_mode_system">跟随系统代理</string>
+    <string name="proxy_mode_direct">全局直连 (不使用代理)</string>
+    <string name="proxy_mode_http">HTTP 代理</string>
+    <string name="proxy_mode_socks5">SOCKS5 代理</string>
+    <string name="proxy_host_hint">代理主机 (如 127.0.0.1)</string>
+    <string name="proxy_port_hint">代理端口 (如 10809)</string>
+    <string name="direct_media_title">强制直连拉图 (图片 CDN 绕过代理)</string>
+    <string name="direct_media_summary">拉取帖子与标签仍走代理/梯子，拉取与保存图片时强制直连 CDN，省流量且提速</string>
+    <string name="test_api_connection">测试 API</string>
+    <string name="test_cdn_connection">测试图片 CDN</string>
+    <string name="save_settings">保存</string>
+    <string name="network_settings_saved">网络设置已保存并生效</string>
+    <string name="network_probe_testing">正在测试连通性…</string>
+    <string name="network_probe_api_ok">API 连通 (%1$s): %2$s</string>
+    <string name="network_probe_api_fail">API 失败 (%1$s): %2$s</string>
+    <string name="network_probe_cdn_ok">图片 CDN 连通 (%1$s): %2$s</string>
+    <string name="network_probe_cdn_fail">图片 CDN 失败 (%1$s): %2$s</string>
 </resources>
